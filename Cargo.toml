@@ -38,3 +38,9 @@ required-features = ["display"]
 [[bin]]
 name = "controller-long"
 path = "src/bin/controller-long.rs"
+
+[profile.dev-fast]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = "off"
