@@ -423,6 +423,7 @@ while the character device is closed.
 - [Kernel driver interface and build details](kernel/README.md)
 - [Architecture and lifecycle](docs/architecture.md)
 - [Hardware and oscilloscope validation plan](docs/hardware-test-plan.md)
+- [QEMU and KASAN driver lifetime test procedure](docs/qemu-kasan.md)
 
 ## Contributing and security
 

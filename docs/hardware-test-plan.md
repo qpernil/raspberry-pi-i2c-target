@@ -361,6 +361,10 @@ triggered scope trace for any mismatch or error-counter change.
 
 ## Unbind with a live file
 
+The [QEMU and KASAN procedure](qemu-kasan.md) describes a proposed
+idle-device test for the lifetime checks below. Record virtual and
+physical results separately. Bus transfers still require the bench.
+
 On an isolated KASAN kernel, open the target once and share that open file
 by inheritance across two processes. Independent second opens return
 `EBUSY`. Block one reader, unbind the platform device, and require the
