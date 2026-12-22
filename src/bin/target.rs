@@ -11,7 +11,7 @@ use std::io;
 use std::os::raw::c_int;
 use std::os::unix::io::AsRawFd;
 use std::ptr::{read_volatile, write_volatile};
-use std::sync::atomic::{fence, AtomicBool, Ordering};
+use std::sync::atomic::{fence, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -22,9 +22,6 @@ const PAGE_LENGTH: usize = 4096;
 const PROT_READ: c_int = 0x1;
 const PROT_WRITE: c_int = 0x2;
 const MAP_SHARED: c_int = 0x01;
-
-const SIGINT: c_int = 2;
-const SIGTERM: c_int = 15;
 
 // GPIO register indices (byte offset / 4).
 const GPPUD: usize = 37;
@@ -57,7 +54,8 @@ const BSC_FR_RX_BUSY: u32 = 1 << 5;
 const MAX_COMMAND: usize = 15;
 const MAX_RESPONSE: usize = 15;
 
-static RUNNING: AtomicBool = AtomicBool::new(true);
+#[path = "common/termination.rs"]
+mod termination;
 
 #[derive(Clone, Copy, Debug)]
 enum PullControl {
@@ -130,11 +128,6 @@ extern "C" {
         offset: isize,
     ) -> *mut c_void;
     fn munmap(address: *mut c_void, length: usize) -> c_int;
-    fn signal(signal: c_int, handler: usize) -> usize;
-}
-
-extern "C" fn stop(_signal: c_int) {
-    RUNNING.store(false, Ordering::Relaxed);
 }
 
 struct RegisterPage {
@@ -143,6 +136,8 @@ struct RegisterPage {
 
 impl RegisterPage {
     fn map(memory: &File, physical_address: usize) -> io::Result<Self> {
+        // SAFETY: The memory file stays open through mmap. A successful mapping
+        // is page-aligned and owned by RegisterPage until Drop.
         let pointer = unsafe {
             mmap(
                 std::ptr::null_mut(),
@@ -163,22 +158,30 @@ impl RegisterPage {
         })
     }
 
+    fn register(&self, index: usize) -> *mut u32 {
+        assert!(index < PAGE_LENGTH / std::mem::size_of::<u32>());
+        self.pointer.wrapping_add(index)
+    }
+
     fn read(&self, register: usize) -> u32 {
         fence(Ordering::SeqCst);
-        let value = unsafe { read_volatile(self.pointer.add(register)) };
+        // SAFETY: register checks the offset within the live MMIO page.
+        let value = unsafe { read_volatile(self.register(register)) };
         fence(Ordering::SeqCst);
         value
     }
 
     fn write(&self, register: usize, value: u32) {
         fence(Ordering::SeqCst);
-        unsafe { write_volatile(self.pointer.add(register), value) };
+        // SAFETY: register selects an aligned word inside the writable MMIO page.
+        unsafe { write_volatile(self.register(register), value) };
         fence(Ordering::SeqCst);
     }
 }
 
 impl Drop for RegisterPage {
     fn drop(&mut self) {
+        // SAFETY: Drop releases the original mapping exactly once with its mapped size.
         unsafe {
             munmap(self.pointer.cast(), PAGE_LENGTH);
         }
@@ -353,10 +356,7 @@ fn main() -> io::Result<()> {
     }
     let address = parse_address(args.get(1))?;
 
-    unsafe {
-        signal(SIGINT, stop as *const () as usize);
-        signal(SIGTERM, stop as *const () as usize);
-    }
+    termination::install();
 
     let target = HardwareTarget::open(address).map_err(|error| {
         if error.kind() == io::ErrorKind::PermissionDenied {
@@ -384,7 +384,7 @@ fn main() -> io::Result<()> {
     println!("press Ctrl-C to restore the pins and exit");
 
     let mut received = Vec::with_capacity(MAX_COMMAND);
-    while RUNNING.load(Ordering::Relaxed) {
+    while termination::running() {
         target.drain_received(&mut received);
 
         if !received.is_empty() && !target.receiving() {

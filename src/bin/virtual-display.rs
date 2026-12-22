@@ -8,7 +8,6 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::raw::c_int;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,22 +20,13 @@ use raspberry_i2c_link::kernel_target::{
 use raspberry_i2c_link::sdl_display::SdlDisplay;
 
 const O_NONBLOCK: c_int = 0x800;
-const SIGINT: c_int = 2;
-const SIGTERM: c_int = 15;
 const DEFAULT_ADDRESS: u16 = 0x3c;
 const DEFAULT_BUTTON_OUTPUTS: (u32, u32) = (5, 26);
 const PARTIAL_FRAME_TIMEOUT: Duration = Duration::from_millis(75);
 const USAGE: &str = "usage: virtual-display [--display ssd1306|sh1106] [--title TEXT] [--button-outputs LEFT,RIGHT|--no-button-outputs] [--vsync] [--idle-pull none|down|up] [address] [kernel-directory]\n       virtual-display --unload";
 
-static RUNNING: AtomicBool = AtomicBool::new(true);
-
-unsafe extern "C" {
-    fn signal(signal: c_int, handler: usize) -> usize;
-}
-
-extern "C" fn stop(_signal: c_int) {
-    RUNNING.store(false, Ordering::Relaxed);
-}
+#[path = "common/termination.rs"]
+mod termination;
 
 struct Options {
     unload: bool,
@@ -327,7 +317,7 @@ impl DisplayRuntime {
             })?;
         }
         if input.close {
-            RUNNING.store(false, Ordering::Relaxed);
+            termination::request_stop();
         }
         Ok(())
     }
@@ -355,7 +345,7 @@ fn serve(
             "SDL left/middle/right thirds drive open-drain GPIO{left}/{right} as left/both/right"
         );
     }
-    while RUNNING.load(Ordering::Relaxed) {
+    while termination::running() {
         let length = match target.read(&mut request) {
             Ok(length) => length,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -415,10 +405,7 @@ fn main() -> io::Result<()> {
         .unwrap_or_else(|| format!("Virtual I2C display - {controller}"));
     let address = parse_address(options.address.as_ref(), DEFAULT_ADDRESS)?;
     let kernel_directory = infer_kernel_directory(options.kernel_directory.as_ref())?;
-    unsafe {
-        signal(SIGINT, stop as *const () as usize);
-        signal(SIGTERM, stop as *const () as usize);
-    }
+    termination::install();
 
     let mut guard = DriverGuard::load(&kernel_directory, address, options.idle_pull, None)?;
     println!(

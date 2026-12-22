@@ -107,6 +107,7 @@ impl IdlePull {
 }
 
 pub fn require_root() -> io::Result<()> {
+    // SAFETY: geteuid has no pointer arguments or other preconditions.
     if unsafe { geteuid() } == 0 {
         Ok(())
     } else {
@@ -252,6 +253,7 @@ fn ensure_artifacts_current(
 
 fn command_output(program: &str, arguments: &[&OsStr]) -> io::Result<Output> {
     Command::new(program)
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .args(arguments)
         .output()
         .map_err(|error| io::Error::new(error.kind(), format!("cannot execute {program}: {error}")))

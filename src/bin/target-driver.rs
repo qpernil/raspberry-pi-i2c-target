@@ -9,27 +9,17 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::raw::c_int;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const DEFAULT_ADDRESS: u16 = 0x13;
 const PREFIX: &[u8] = b"ACK: ";
 const O_NONBLOCK: c_int = 0x800;
-const SIGINT: c_int = 2;
-const SIGTERM: c_int = 15;
 
 const USAGE: &str = "usage: target-driver [--receive-only] [--ready-gpio GPIO] [--idle-pull none|down|up] [address] [kernel-directory]\n       target-driver --unload";
 
-static RUNNING: AtomicBool = AtomicBool::new(true);
-
-extern "C" {
-    fn signal(signal: c_int, handler: usize) -> usize;
-}
-
-extern "C" fn stop(_signal: c_int) {
-    RUNNING.store(false, Ordering::Relaxed);
-}
+#[path = "common/termination.rs"]
+mod termination;
 
 struct Options {
     unload: bool,
@@ -164,7 +154,7 @@ fn serve(receive_only: bool) -> io::Result<()> {
     } else {
         println!("waiting for I2C requests on {DEVICE}; press Ctrl+C to stop");
     }
-    while RUNNING.load(Ordering::Relaxed) {
+    while termination::running() {
         let length = match target.read(&mut request) {
             Ok(length) => length,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -237,10 +227,7 @@ fn main() -> io::Result<()> {
     let address = kernel_target::parse_address(options.address.as_ref(), DEFAULT_ADDRESS)?;
     let kernel_directory =
         kernel_target::infer_kernel_directory(options.kernel_directory.as_ref())?;
-    unsafe {
-        signal(SIGINT, stop as *const () as usize);
-        signal(SIGTERM, stop as *const () as usize);
-    }
+    termination::install();
 
     let ready_description = options
         .ready_gpio

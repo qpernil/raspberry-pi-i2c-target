@@ -113,6 +113,7 @@ mod platform {
     }
 
     fn sdl_error(context: &str) -> io::Error {
+        // SAFETY: Copy SDL’s thread-local error string before the next SDL call.
         let detail = unsafe {
             let pointer = SDL_GetError();
             if pointer.is_null() {
@@ -128,23 +129,30 @@ mod platform {
         window: *mut c_void,
         renderer: *mut c_void,
         texture: *mut c_void,
-        mouse_buttons: ButtonState,
         reported_buttons: ButtonState,
     }
 
     impl SdlDisplay {
         pub fn new(title: &str, vsync: bool) -> io::Result<Self> {
-            if unsafe { SDL_Init(SDL_INIT_VIDEO) } != 0 {
-                return Err(sdl_error("SDL video initialization failed"));
-            }
-
             let title = CString::new(title).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "SDL window title must not contain a NUL byte",
                 )
             })?;
-            let window = unsafe {
+            // SAFETY: the standalone display loop initializes SDL video on its main thread.
+            if unsafe { SDL_Init(SDL_INIT_VIDEO) } != 0 {
+                return Err(sdl_error("SDL video initialization failed"));
+            }
+            // Install each handle immediately so Drop also unwinds partial initialization.
+            let mut display = Self {
+                window: ptr::null_mut(),
+                renderer: ptr::null_mut(),
+                texture: ptr::null_mut(),
+                reported_buttons: ButtonState::default(),
+            };
+            // SAFETY: title is NUL-terminated and live through window creation.
+            display.window = unsafe {
                 SDL_CreateWindow(
                     title.as_ptr(),
                     SDL_WINDOWPOS_CENTERED,
@@ -154,74 +162,65 @@ mod platform {
                     SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE,
                 )
             };
-            if window.is_null() {
-                let error = sdl_error("SDL window creation failed");
-                unsafe { SDL_Quit() };
-                return Err(error);
+            if display.window.is_null() {
+                return Err(sdl_error("SDL window creation failed"));
             }
+            display.create_renderer(vsync)?;
+            display.create_texture()?;
+            display.render(&[0; FRAMEBUFFER_SIZE])?;
+            Ok(display)
+        }
 
-            let renderer_flags =
+        fn create_renderer(&mut self, vsync: bool) -> io::Result<()> {
+            let flags =
                 SDL_RENDERER_ACCELERATED | if vsync { SDL_RENDERER_PRESENTVSYNC } else { 0 };
-            let mut renderer = unsafe { SDL_CreateRenderer(window, -1, renderer_flags) };
-            if renderer.is_null() && !vsync {
-                renderer = unsafe { SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE) };
-            }
-            if renderer.is_null() {
-                let error = sdl_error("SDL renderer creation failed");
-                unsafe {
-                    SDL_DestroyWindow(window);
-                    SDL_Quit();
+            // SAFETY: new validated the window. The fallback runs only if
+            // the first attempt returned no renderer.
+            unsafe {
+                self.renderer = SDL_CreateRenderer(self.window, -1, flags);
+                if self.renderer.is_null() && !vsync {
+                    self.renderer = SDL_CreateRenderer(self.window, -1, SDL_RENDERER_SOFTWARE);
                 }
-                return Err(error);
+            }
+            if self.renderer.is_null() {
+                return Err(sdl_error("SDL renderer creation failed"));
             }
             if vsync {
                 eprintln!("SDL renderer synchronized to the display refresh");
             }
-            if unsafe {
-                SDL_RenderSetLogicalSize(renderer, DISPLAY_WIDTH as c_int, DISPLAY_HEIGHT as c_int)
-            } != 0
-            {
-                let error = sdl_error("SDL logical-size configuration failed");
-                unsafe {
-                    SDL_DestroyRenderer(renderer);
-                    SDL_DestroyWindow(window);
-                    SDL_Quit();
+            Ok(())
+        }
+
+        fn create_texture(&mut self) -> io::Result<()> {
+            // SAFETY: create_renderer succeeded and self owns the renderer.
+            // The streaming ARGB8888 texture uses the same dimensions as render.
+            unsafe {
+                if SDL_RenderSetLogicalSize(
+                    self.renderer,
+                    DISPLAY_WIDTH as c_int,
+                    DISPLAY_HEIGHT as c_int,
+                ) != 0
+                {
+                    return Err(sdl_error("SDL logical-size configuration failed"));
                 }
-                return Err(error);
-            }
-            let texture = unsafe {
-                SDL_CreateTexture(
-                    renderer,
+                self.texture = SDL_CreateTexture(
+                    self.renderer,
                     SDL_PIXELFORMAT_ARGB8888,
                     SDL_TEXTUREACCESS_STREAMING,
                     DISPLAY_WIDTH as c_int,
                     DISPLAY_HEIGHT as c_int,
-                )
-            };
-            if texture.is_null() {
-                let error = sdl_error("SDL streaming-texture creation failed");
-                unsafe {
-                    SDL_DestroyRenderer(renderer);
-                    SDL_DestroyWindow(window);
-                    SDL_Quit();
-                }
-                return Err(error);
+                );
             }
-
-            let mut display = Self {
-                window,
-                renderer,
-                texture,
-                mouse_buttons: ButtonState::default(),
-                reported_buttons: ButtonState::default(),
-            };
-            display.render(&[0; FRAMEBUFFER_SIZE])?;
-            Ok(display)
+            if self.texture.is_null() {
+                return Err(sdl_error("SDL streaming-texture creation failed"));
+            }
+            Ok(())
         }
 
         pub fn render(&mut self, framebuffer: &[u8; FRAMEBUFFER_SIZE]) -> io::Result<()> {
             let mut pixels = ptr::null_mut();
             let mut pitch = 0;
+            // SAFETY: The streaming texture is live and both output slots are writable.
             if unsafe { SDL_LockTexture(self.texture, ptr::null(), &mut pixels, &mut pitch) } != 0 {
                 return Err(sdl_error("SDL streaming-texture lock failed"));
             }
@@ -237,14 +236,18 @@ mod platform {
                     } else {
                         PIXEL_OFF
                     };
+                    // SAFETY: The lock covers all DISPLAY_HEIGHT rows at the returned pitch.
+                    // Each row contains DISPLAY_WIDTH four-byte pixels.
                     unsafe {
                         let row = pixels.cast::<u8>().add(output_y * pitch as usize);
                         ptr::write_unaligned(row.add(output_x * 4).cast::<u32>(), color);
                     }
                 }
             }
+            // SAFETY: The successful lock above has no intervening return.
             unsafe { SDL_UnlockTexture(self.texture) };
 
+            // SAFETY: Both handles are live and the texture belongs to this renderer.
             unsafe {
                 SDL_SetRenderDrawColor(self.renderer, 0x00, 0x00, 0x00, 0xff);
                 if SDL_RenderClear(self.renderer) != 0 {
@@ -258,9 +261,23 @@ mod platform {
             Ok(())
         }
 
+        fn mouse_buttons(&self) -> ButtonState {
+            let (mut x, mut y, mut width) = (0, 0, 0);
+            // SAFETY: SDL writes to live integer slots, the window is owned
+            // by self, and SDL_GetWindowSize accepts a null height output.
+            unsafe {
+                if SDL_GetMouseState(&mut x, &mut y) & 1 == 0 {
+                    return ButtonState::default();
+                }
+                SDL_GetWindowSize(self.window, &mut width, ptr::null_mut());
+            }
+            mouse_buttons_for_x(x, width)
+        }
+
         pub fn poll_input(&mut self) -> SdlInput {
             let mut close = false;
             let mut event = SdlEvent { bytes: [0; 56] };
+            // SAFETY: event has the size and alignment required for SDL_Event.
             while unsafe { SDL_PollEvent(&mut event) } != 0 {
                 let event_type = u32::from_ne_bytes(event.bytes[0..4].try_into().unwrap());
                 if event_type == SDL_QUIT {
@@ -268,17 +285,7 @@ mod platform {
                 }
                 event.bytes.fill(0);
             }
-            let mut mouse_x = 0;
-            let mut mouse_y = 0;
-            let mouse_mask = unsafe { SDL_GetMouseState(&mut mouse_x, &mut mouse_y) };
-            if mouse_mask & 1 != 0 {
-                let mut width = 0;
-                unsafe { SDL_GetWindowSize(self.window, &mut width, ptr::null_mut()) };
-                self.mouse_buttons = mouse_buttons_for_x(mouse_x, width);
-            } else {
-                self.mouse_buttons = ButtonState::default();
-            }
-            let buttons = self.mouse_buttons;
+            let buttons = self.mouse_buttons();
             if buttons != self.reported_buttons {
                 eprintln!("SDL held buttons: {buttons:?}");
                 self.reported_buttons = buttons;
@@ -289,6 +296,7 @@ mod platform {
 
     impl Drop for SdlDisplay {
         fn drop(&mut self) {
+            // SAFETY: Each non-null handle is owned and released once in reverse creation order.
             unsafe {
                 if !self.texture.is_null() {
                     SDL_DestroyTexture(self.texture);

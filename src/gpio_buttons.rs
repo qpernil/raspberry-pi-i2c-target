@@ -97,6 +97,29 @@ mod platform {
         fn ioctl(fd: c_int, request: c_ulong, argument: *mut c_void) -> c_int;
     }
 
+    impl LineRequest {
+        fn acquire(mut self, chip: &std::fs::File) -> io::Result<OwnedFd> {
+            // SAFETY: self is a writable GPIO v2 request. On success the
+            // kernel transfers one fresh line descriptor, adopted once below.
+            unsafe {
+                if ioctl(
+                    chip.as_raw_fd(),
+                    GPIO_V2_GET_LINE_IOCTL,
+                    (&mut self as *mut Self).cast(),
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if self.fd < 0 {
+                    return Err(io::Error::other(
+                        "GPIO line request returned an invalid descriptor",
+                    ));
+                }
+                Ok(OwnedFd::from_raw_fd(self.fd))
+            }
+        }
+    }
+
     pub struct GpioButtonOutputs {
         lines: OwnedFd,
         state: ButtonState,
@@ -122,24 +145,8 @@ mod platform {
             };
             request.num_lines = 2;
 
-            if unsafe {
-                ioctl(
-                    chip.as_raw_fd(),
-                    GPIO_V2_GET_LINE_IOCTL,
-                    (&mut request as *mut LineRequest).cast(),
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if request.fd < 0 {
-                return Err(io::Error::other(
-                    "GPIO line request returned an invalid descriptor",
-                ));
-            }
-
             Ok(Self {
-                lines: unsafe { OwnedFd::from_raw_fd(request.fd) },
+                lines: request.acquire(&chip)?,
                 state: ButtonState::default(),
             })
         }
@@ -152,6 +159,7 @@ mod platform {
                 bits: u64::from(!state.left) | (u64::from(!state.right) << 1),
                 mask: 0x3,
             };
+            // SAFETY: The values structure matches the GPIO v2 ioctl on this live line handle.
             if unsafe {
                 ioctl(
                     self.lines.as_raw_fd(),

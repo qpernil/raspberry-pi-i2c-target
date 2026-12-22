@@ -6,21 +6,16 @@
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
-use std::os::raw::{c_int, c_ulong};
-use std::os::unix::io::AsRawFd;
 use std::thread;
 use std::time::Duration;
 
-const I2C_SLAVE: c_ulong = 0x0703;
+#[path = "common/controller_bus.rs"]
+mod controller_bus;
 const DEFAULT_ADDRESS: u16 = 0x13;
 const DEFAULT_BUS: &str = "/dev/i2c-1";
 // The BSC target has a 16-byte hardware FIFO. Keep the entire command in
 // that FIFO so target-side Linux scheduling cannot cause an overrun.
 const MAX_COMMAND: usize = 15;
-
-extern "C" {
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-}
 
 fn parse_address(value: Option<&String>) -> io::Result<u16> {
     let Some(value) = value else {
@@ -74,10 +69,7 @@ fn main() -> io::Result<()> {
 
     // I2C_SLAVE chooses the remote target address for subsequent read/write
     // calls. Despite its name, it does not put this Pi into target mode.
-    let result = unsafe { ioctl(bus.as_raw_fd(), I2C_SLAVE, c_ulong::from(address)) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    controller_bus::select_target(&bus, address)?;
 
     bus.write_all(message.as_bytes())?;
     println!("sent to 0x{address:02x}: {message:?}");
