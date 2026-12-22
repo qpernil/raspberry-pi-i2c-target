@@ -33,6 +33,7 @@ path = "src/bin/target-driver.rs"
 [[bin]]
 name = "virtual-display"
 path = "src/bin/virtual-display.rs"
+required-features = ["display"]
 
 [[bin]]
 name = "controller-long"

@@ -124,6 +124,11 @@ The target appears only while its character device is open.
 
 ## Source and builds
 
+The default `display` feature links the virtual display against SDL2
+(`libsdl2-dev` on Debian or Ubuntu, `brew install sdl2` on macOS).
+Use `cargo test --locked --no-default-features` or build with
+`--no-default-features` to omit the display and its SDL2 dependency.
+
 GitHub `main` is the source of truth. Clone it once on each machine and update
 that checkout rather than copying source files between boards:
 

@@ -20,6 +20,10 @@ jobs:
       - name: Check workspace advisories and licenses
         if: runner.os == 'Linux'
         run: cargo deny --workspace --locked check advisories licenses
+      - name: Check headless tools without SDL2
+        run: |
+          cargo test --locked --all-targets --no-default-features
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install --yes device-tree-compiler libsdl2-dev
       - name: Install Rust components
