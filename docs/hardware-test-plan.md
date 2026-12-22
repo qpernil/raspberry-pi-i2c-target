@@ -358,3 +358,16 @@ triggered scope trace for any mismatch or error-counter change.
 - Driver counters before and after each run
 - Representative waveforms and decoded transactions
 - Payload count, byte count, mismatches, retries, and elapsed time
+
+## Unbind with a live file
+
+On an isolated KASAN kernel, open the target once and share that open file
+by inheritance across two processes. Independent second opens return
+`EBUSY`. Block one reader, unbind the platform device, and require the
+reader, a subsequent write and all supported ioctls to fail with `ENODEV`.
+Poll must report hangup and error. Close both file references, inspect the
+kernel log for KASAN reports, then rebind, reopen and repeat the transfer
+checks. Record kernel version and log with the bench results.
+
+The driver holds a reference for each successful open and a device reference
+through IRQ teardown. The final reference releases both state and RX ring.

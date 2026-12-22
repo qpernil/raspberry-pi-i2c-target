@@ -8,7 +8,9 @@
  * receive-idle with an empty RX FIFO. A closed device stays electrically idle.
  */
 
+#include <linux/compat.h>
 #include <linux/delay.h>
+#include <linux/kref.h>
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/gpio/consumer.h>
@@ -82,6 +84,7 @@ struct bsc_rx_slot {
 };
 
 struct bsc_target {
+	struct kref refs;
 	struct device *dev;
 	void __iomem *regs;
 	int irq;
@@ -398,6 +401,24 @@ static void bsc_deactivate(struct bsc_target *bsc)
 	pinctrl_select_state(bsc->pinctrl, bsc->pins_idle);
 }
 
+static void bsc_free(struct kref *refs)
+{
+	struct bsc_target *bsc = container_of(refs, struct bsc_target, refs);
+
+	kvfree(bsc->rx_slots);
+	kfree(bsc);
+}
+
+/* Registered before IRQ and MMIO so devres drops the device reference
+ * after the last callback, including on probe errors.
+ */
+static void bsc_put_device(void *data)
+{
+	struct bsc_target *bsc = data;
+
+	kref_put(&bsc->refs, bsc_free);
+}
+
 static int bsc_open(struct inode *inode, struct file *file)
 {
 	struct miscdevice *misc = file->private_data;
@@ -418,6 +439,8 @@ static int bsc_open(struct inode *inode, struct file *file)
 		ret = -ENODEV;
 	else
 		ret = bsc_activate(bsc);
+	if (!ret)
+		kref_get(&bsc->refs);
 	mutex_unlock(&bsc->state_lock);
 	if (ret)
 		atomic_set(&bsc->opened, 0);
@@ -433,6 +456,7 @@ static int bsc_release(struct inode *inode, struct file *file)
 		bsc_deactivate(bsc);
 	mutex_unlock(&bsc->state_lock);
 	atomic_set(&bsc->opened, 0);
+	kref_put(&bsc->refs, bsc_free);
 	return 0;
 }
 
@@ -467,6 +491,11 @@ retry:
 	}
 
 	spin_lock_irqsave(&bsc->lock, flags);
+	if (bsc->dead) {
+		spin_unlock_irqrestore(&bsc->lock, flags);
+		ret = -ENODEV;
+		goto out_unlock;
+	}
 	if (!bsc->rx_count) {
 		spin_unlock_irqrestore(&bsc->lock, flags);
 		goto retry;
@@ -533,6 +562,8 @@ static ssize_t bsc_queue_response(struct file *file, const char __user *buffer,
 	u8 *temporary;
 	int ret;
 
+	if (READ_ONCE(bsc->dead))
+		return -ENODEV;
 	if (!count || count > BSC_MAX_TRANSFER)
 		return -EMSGSIZE;
 
@@ -591,31 +622,34 @@ static long bsc_ioctl(struct file *file, unsigned int command,
 	unsigned long flags;
 	int ret;
 
+	spin_lock_irqsave(&bsc->lock, flags);
+	if (bsc->dead) {
+		spin_unlock_irqrestore(&bsc->lock, flags);
+		return -ENODEV;
+	}
 	switch (command) {
 	case BSC_TARGET_IOC_GET_INFO:
+		spin_unlock_irqrestore(&bsc->lock, flags);
 		return copy_to_user((void __user *)argument, &info, sizeof(info)) ?
 			-EFAULT : 0;
 	case BSC_TARGET_IOC_GET_STATS:
-		spin_lock_irqsave(&bsc->lock, flags);
 		stats = bsc->stats;
 		spin_unlock_irqrestore(&bsc->lock, flags);
 		return copy_to_user((void __user *)argument, &stats, sizeof(stats)) ?
 			-EFAULT : 0;
 	case BSC_TARGET_IOC_RECOVER:
-		spin_lock_irqsave(&bsc->lock, flags);
-		ret = bsc->dead || !bsc->active ? -ENODEV :
-			bsc_recover_response_locked(bsc);
-		spin_unlock_irqrestore(&bsc->lock, flags);
-		return ret;
+		ret = bsc->active ? bsc_recover_response_locked(bsc) : -ENODEV;
+		break;
 	case BSC_TARGET_IOC_CLEAR_STATS:
-		spin_lock_irqsave(&bsc->lock, flags);
 		memset(&bsc->stats, 0, sizeof(bsc->stats));
 		bsc->recoveries = 0;
-		spin_unlock_irqrestore(&bsc->lock, flags);
-		return 0;
+		ret = 0;
+		break;
 	default:
-		return -ENOTTY;
+		ret = -ENOTTY;
 	}
+	spin_unlock_irqrestore(&bsc->lock, flags);
+	return ret;
 }
 
 static const struct file_operations bsc_fops = {
@@ -626,7 +660,9 @@ static const struct file_operations bsc_fops = {
 	.write = bsc_queue_response,
 	.poll = bsc_poll,
 	.unlocked_ioctl = bsc_ioctl,
-	.compat_ioctl = bsc_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 };
 
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
@@ -661,13 +697,6 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(stats);
 
-static void bsc_free_rx_slots(void *data)
-{
-	struct bsc_target *bsc = data;
-
-	kvfree(bsc->rx_slots);
-}
-
 static int bsc_probe(struct platform_device *pdev)
 {
 	struct bsc_target *bsc;
@@ -676,17 +705,18 @@ static int bsc_probe(struct platform_device *pdev)
 	u32 poll_ns = BSC_DEFAULT_POLL_NS;
 	int ret;
 
-	bsc = devm_kzalloc(&pdev->dev, sizeof(*bsc), GFP_KERNEL);
+	bsc = kzalloc(sizeof(*bsc), GFP_KERNEL);
 	if (!bsc)
 		return -ENOMEM;
+	kref_init(&bsc->refs);
+	ret = devm_add_action_or_reset(&pdev->dev, bsc_put_device, bsc);
+	if (ret)
+		return ret;
 	bsc->dev = &pdev->dev;
 	bsc->rx_slots = kvcalloc(BSC_RX_SLOTS, sizeof(*bsc->rx_slots),
 				 GFP_KERNEL);
 	if (!bsc->rx_slots)
 		return -ENOMEM;
-	ret = devm_add_action_or_reset(&pdev->dev, bsc_free_rx_slots, bsc);
-	if (ret)
-		return ret;
 	platform_set_drvdata(pdev, bsc);
 
 	resource = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -752,38 +782,40 @@ static int bsc_probe(struct platform_device *pdev)
 	bsc->miscdev.fops = &bsc_fops;
 	bsc->miscdev.parent = &pdev->dev;
 	bsc->miscdev.mode = 0660;
-	ret = misc_register(&bsc->miscdev);
+	ret = device_create_file(&pdev->dev, &dev_attr_stats);
 	if (ret)
 		return ret;
 
-	ret = device_create_file(&pdev->dev, &dev_attr_stats);
-	if (ret)
-		goto unregister_misc;
+	/* Publish the character device only after all other setup succeeds. */
+	ret = misc_register(&bsc->miscdev);
+	if (ret) {
+		device_remove_file(&pdev->dev, &dev_attr_stats);
+		return ret;
+	}
 
 	dev_info(&pdev->dev,
 		 "inactive I2C target 0x%02x, IRQ %d, max transfer %u, RX slots %u, poll %u ns\n",
 		 bsc->address, bsc->irq, BSC_MAX_TRANSFER, BSC_RX_SLOTS,
 		 bsc->poll_interval_ns);
 	return 0;
-
-unregister_misc:
-	misc_deregister(&bsc->miscdev);
-	return ret;
 }
 
 static void bsc_remove(struct platform_device *pdev)
 {
 	struct bsc_target *bsc = platform_get_drvdata(pdev);
+	unsigned long flags;
 
+	misc_deregister(&bsc->miscdev);
 	mutex_lock(&bsc->state_lock);
-	bsc->dead = true;
+	spin_lock_irqsave(&bsc->lock, flags);
+	WRITE_ONCE(bsc->dead, true);
+	spin_unlock_irqrestore(&bsc->lock, flags);
 	bsc_deactivate(bsc);
 	mutex_unlock(&bsc->state_lock);
 	wake_up_interruptible(&bsc->rx_wait);
 	synchronize_irq(bsc->irq);
 
 	device_remove_file(&pdev->dev, &dev_attr_stats);
-	misc_deregister(&bsc->miscdev);
 }
 
 static const struct of_device_id bsc_of_match[] = {
